@@ -1,9 +1,11 @@
-"""Streamlit entry point for ResearchPilot AI (Phase 5, Component 4: Results Dashboard)."""
+"""Streamlit entry point for ResearchPilot AI (Phase 6, Component 4: History Integration)."""
 
 from __future__ import annotations
 
 import os
+import uuid
 from collections import defaultdict
+from datetime import datetime, timezone
 from typing import Any
 
 import streamlit as st
@@ -11,7 +13,15 @@ from dotenv import load_dotenv
 from pydantic import ValidationError
 
 from agents.researcher import ResearchFinding
-from graph.state import AnalysisResult, FactCheckResult
+from database.connection import DatabaseError
+from database.repository import (
+    DuplicateSessionError,
+    RepositoryError,
+    RepositoryValidationError,
+    ResearchRepository,
+    SessionSummary,
+)
+from graph.state import AnalysisResult, FactCheckResult, ResearchInput
 from services.report_service import ReportPackage, ReportService, ReportServiceError
 from services.research_service import (
     ResearchProgressEvent,
@@ -23,6 +33,7 @@ from tools.source_extractor import SourceMetadata
 load_dotenv()
 
 DEPTH_OPTIONS = ["Basic", "Standard", "Detailed"]
+HISTORY_PAGE_SIZE = 5
 
 
 def is_mock_mode() -> bool:
@@ -40,14 +51,27 @@ def get_report_service() -> ReportService:
     return ReportService()
 
 
+def get_repository() -> ResearchRepository:
+    """Construct the SQLite ResearchRepository instance used by the UI."""
+    return ResearchRepository()
+
+
 def _init_session_state() -> None:
     """Ensure required Streamlit session_state keys exist across reruns."""
-    if "latest_result" not in st.session_state:
-        st.session_state["latest_result"] = None
-    if "progress_events" not in st.session_state:
-        st.session_state["progress_events"] = []
-    if "last_error" not in st.session_state:
-        st.session_state["last_error"] = None
+    defaults: dict[str, Any] = {
+        "latest_result": None,
+        "progress_events": [],
+        "last_error": None,
+        "persistence_error": None,
+        "active_session_id": None,
+        "saved_session_ids": set(),
+        "history_page": 0,
+        "confirm_delete_session_id": None,
+        "history_notice": None,
+    }
+    for key, value in defaults.items():
+        if key not in st.session_state:
+            st.session_state[key] = value
 
 
 def _inject_styles() -> None:
@@ -105,8 +129,59 @@ def _render_status_bar() -> None:
         st.metric("Search Provider", search_provider)
 
 
-def _render_research_form(research_service: ResearchService) -> None:
-    """Render the research input form, validate inputs, and run ResearchService."""
+def _persist_session(
+    repository: ResearchRepository | None,
+    result: ResearchServiceResult,
+    session_id: str,
+    created_at: str,
+    finished_at: str,
+    research_input: ResearchInput,
+) -> None:
+    """Save a completed or failed execution once without discarding UI results on error."""
+    if session_id in st.session_state["saved_session_ids"]:
+        return
+
+    if repository is None:
+        st.session_state["persistence_error"] = (
+            "Database is unavailable; the research result is shown below for this session only."
+        )
+        return
+
+    try:
+        repository.save_session(
+            result=result,
+            session_id=session_id,
+            created_at=created_at,
+            finished_at=finished_at,
+            research_input=research_input,
+        )
+        saved_ids = set(st.session_state["saved_session_ids"])
+        saved_ids.add(session_id)
+        st.session_state["saved_session_ids"] = saved_ids
+        st.session_state["persistence_error"] = None
+    except DuplicateSessionError as exc:
+        st.session_state["persistence_error"] = (
+            f"Session already exists in history ({exc}); displayed result was not overwritten."
+        )
+    except RepositoryValidationError as exc:
+        st.session_state["persistence_error"] = (
+            f"Could not save session due to repository validation: {exc}"
+        )
+    except RepositoryError as exc:
+        st.session_state["persistence_error"] = (
+            f"Could not save research session in repository: {exc}"
+        )
+    except DatabaseError as exc:
+        st.session_state["persistence_error"] = (
+            f"Could not save research session to database: {exc}"
+        )
+
+
+def _render_research_form(
+    research_service: ResearchService,
+    repository: ResearchRepository | None,
+) -> None:
+    """Render the research input form, validate inputs, execute workflow, and save session."""
     st.subheader("Start New Research")
 
     with st.form("research_input_form", clear_on_submit=False):
@@ -157,6 +232,8 @@ def _render_research_form(research_service: ResearchService) -> None:
         return
 
     st.session_state["last_error"] = None
+    st.session_state["persistence_error"] = None
+    st.session_state["history_notice"] = None
     st.session_state["progress_events"] = []
 
     try:
@@ -172,7 +249,10 @@ def _render_research_form(research_service: ResearchService) -> None:
         st.error(st.session_state["last_error"])
         return
 
+    run_session_id = str(uuid.uuid4())
+    started_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     recorded_events: list[dict[str, Any]] = []
+
     with st.status("Running multi-agent research workflow...", expanded=True) as status_box:
         def handle_progress(event: ResearchProgressEvent) -> None:
             recorded_events.append(
@@ -198,8 +278,21 @@ def _render_research_form(research_service: ResearchService) -> None:
             state="complete" if result.success else "error",
         )
 
+    finished_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     st.session_state["progress_events"] = recorded_events
     st.session_state["latest_result"] = result
+    st.session_state["active_session_id"] = run_session_id
+    st.session_state["history_page"] = 0
+    st.session_state["confirm_delete_session_id"] = None
+
+    _persist_session(
+        repository=repository,
+        result=result,
+        session_id=run_session_id,
+        created_at=started_at,
+        finished_at=finished_at,
+        research_input=validated_input,
+    )
 
 
 def _render_executive_summary_and_downloads(
@@ -370,9 +463,28 @@ def _render_fact_checking_tab(
             st.caption(f"Recommended note: {check.recommended_correction}")
 
 
+def _render_partial_failed_details(result: ResearchServiceResult) -> None:
+    """Render any partial artifacts captured on a failed session."""
+    if not (result.sources or result.findings or result.research_plan):
+        return
+
+    with st.expander("Partial Results Captured Before Failure", expanded=False):
+        if result.research_plan is not None:
+            st.markdown(f"**Planned Objective:** {result.research_plan.objective}")
+        if result.sources:
+            _render_sources_tab(result.sources)
+        if result.findings:
+            _render_findings_tab(result.findings)
+
+
 def _render_results_dashboard(report_service: ReportService) -> None:
     """Render the full Research Results Dashboard from session state."""
+    persistence_error: str | None = st.session_state.get("persistence_error")
     result: ResearchServiceResult | None = st.session_state.get("latest_result")
+
+    if persistence_error:
+        st.warning(persistence_error)
+
     if result is None:
         return
 
@@ -380,6 +492,7 @@ def _render_results_dashboard(report_service: ReportService) -> None:
     if not result.success:
         error_text = "; ".join(result.errors) or "Research execution failed."
         st.error(f"Research failed: {error_text}")
+        _render_partial_failed_details(result)
         return
 
     st.success(
@@ -421,6 +534,146 @@ def _render_results_dashboard(report_service: ReportService) -> None:
         _render_fact_checking_tab(result.fact_checks, result.research_iteration)
 
 
+def _format_session_timestamp(raw_ts: str) -> str:
+    """Format an ISO timestamp concisely for sidebar history display."""
+    return raw_ts[:19].replace("T", " ")
+
+
+def _render_history_item(
+    summary: SessionSummary,
+    repository: ResearchRepository,
+) -> None:
+    """Render a single saved session entry with Open and confirmed Delete actions."""
+    is_active = summary.session_id == st.session_state.get("active_session_id")
+    badge = "Completed" if summary.success else f"Failed ({summary.status})"
+    active_tag = " [Active]" if is_active else ""
+
+    with st.container(border=True):
+        st.markdown(f"**{summary.research_topic}**{active_tag}")
+        st.caption(
+            f"{_format_session_timestamp(summary.created_at)} | "
+            f"{badge} | {summary.research_depth} | "
+            f"{summary.source_count} source(s)"
+        )
+
+        col_open, col_del = st.columns(2)
+        with col_open:
+            if st.button("Open", key=f"open_session_{summary.session_id}"):
+                try:
+                    loaded = repository.get_session(summary.session_id)
+                except DatabaseError as exc:
+                    st.session_state["history_notice"] = (
+                        f"Could not load session: {exc}"
+                    )
+                    st.rerun()
+                if loaded is None:
+                    st.session_state["history_notice"] = (
+                        "That session could not be found. It may have been deleted."
+                    )
+                else:
+                    st.session_state["latest_result"] = loaded
+                    st.session_state["active_session_id"] = summary.session_id
+                    st.session_state["persistence_error"] = None
+                    st.session_state["history_notice"] = None
+                    st.session_state["confirm_delete_session_id"] = None
+                st.rerun()
+
+        with col_del:
+            if st.button("Delete", key=f"delete_session_{summary.session_id}"):
+                st.session_state["confirm_delete_session_id"] = summary.session_id
+                st.session_state["history_notice"] = None
+                st.rerun()
+
+        if st.session_state.get("confirm_delete_session_id") == summary.session_id:
+            st.warning("Confirm permanent deletion of this session?")
+            c_yes, c_no = st.columns(2)
+            with c_yes:
+                if st.button(
+                    "Confirm Delete",
+                    key=f"confirm_delete_{summary.session_id}",
+                ):
+                    try:
+                        deleted = repository.delete_session(summary.session_id)
+                    except DatabaseError as exc:
+                        st.session_state["history_notice"] = (
+                            f"Could not delete session: {exc}"
+                        )
+                        st.rerun()
+
+                    if not deleted:
+                        st.session_state["history_notice"] = (
+                            "Session was already missing or deleted."
+                        )
+                    else:
+                        st.session_state["history_notice"] = "Session deleted."
+
+                    if st.session_state.get("active_session_id") == summary.session_id:
+                        st.session_state["active_session_id"] = None
+                        st.session_state["latest_result"] = None
+                    st.session_state["confirm_delete_session_id"] = None
+                    st.rerun()
+
+            with c_no:
+                if st.button("Cancel", key=f"cancel_delete_{summary.session_id}"):
+                    st.session_state["confirm_delete_session_id"] = None
+                    st.rerun()
+
+
+def _render_research_history(repository: ResearchRepository | None) -> None:
+    """Render paginated SQLite Research History in the sidebar."""
+    with st.sidebar:
+        st.header("Research History")
+
+        notice: str | None = st.session_state.get("history_notice")
+        if notice:
+            st.info(notice)
+
+        if repository is None:
+            st.error("Research history is unavailable because the database could not be initialized.")
+            return
+
+        page = max(0, int(st.session_state.get("history_page", 0)))
+        try:
+            rows = repository.list_sessions(
+                limit=HISTORY_PAGE_SIZE + 1,
+                offset=page * HISTORY_PAGE_SIZE,
+            )
+            if not rows and page > 0:
+                page = max(0, page - 1)
+                st.session_state["history_page"] = page
+                rows = repository.list_sessions(
+                    limit=HISTORY_PAGE_SIZE + 1,
+                    offset=page * HISTORY_PAGE_SIZE,
+                )
+        except DatabaseError as exc:
+            st.error(f"Could not load research history: {exc}")
+            return
+
+        if not rows:
+            st.info("No saved research sessions yet. Run a topic to save history.")
+            return
+
+        has_next = len(rows) > HISTORY_PAGE_SIZE
+        visible = rows[:HISTORY_PAGE_SIZE]
+
+        for summary in visible:
+            _render_history_item(summary, repository)
+
+        if page > 0 or has_next:
+            p_prev, p_next = st.columns(2)
+            with p_prev:
+                if st.button("Previous", disabled=(page == 0), key="history_prev_btn"):
+                    st.session_state["history_page"] = page - 1
+                    st.session_state["confirm_delete_session_id"] = None
+                    st.rerun()
+            with p_next:
+                if st.button("Next", disabled=(not has_next), key="history_next_btn"):
+                    st.session_state["history_page"] = page + 1
+                    st.session_state["confirm_delete_session_id"] = None
+                    st.rerun()
+            st.caption(f"Page {page + 1}")
+
+
 def main() -> None:
     """Render the ResearchPilot AI Streamlit dashboard."""
     st.set_page_config(
@@ -443,8 +696,15 @@ def main() -> None:
     research_service = get_research_service()
     report_service = get_report_service()
 
-    _render_research_form(research_service)
+    repository: ResearchRepository | None = None
+    try:
+        repository = get_repository()
+    except DatabaseError as exc:
+        st.session_state["persistence_error"] = f"Database initialization error: {exc}"
+
+    _render_research_form(research_service, repository)
     _render_results_dashboard(report_service)
+    _render_research_history(repository)
 
 
 if __name__ == "__main__":

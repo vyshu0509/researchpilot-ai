@@ -62,6 +62,8 @@ class ResearchServiceResult(BaseModel):
     research_topic: str
     user_requirements: str = ""
     research_depth: ResearchDepth = "Standard"
+    max_subtopics: int = Field(default=4, ge=1, le=7)
+    max_research_iterations: int = Field(default=1, ge=0, le=3)
     mock_mode: bool = True
     research_plan: ResearchPlan | None = None
     subtopics: list[SubtopicPlan] = Field(default_factory=list)
@@ -91,6 +93,8 @@ class ResearchServiceResult(BaseModel):
             research_topic=state["research_topic"],
             user_requirements=state.get("user_requirements", ""),
             research_depth=state.get("research_depth", "Standard"),
+            max_subtopics=int(state.get("max_subtopics", 4)),
+            max_research_iterations=int(state.get("max_research_iterations", 1)),
             mock_mode=mock_mode,
             research_plan=state.get("research_plan"),
             subtopics=list(state.get("subtopics") or []),
@@ -271,6 +275,8 @@ class ResearchService:
                 research_topic=validated.research_topic,
                 user_requirements=validated.user_requirements,
                 research_depth=validated.research_depth,
+                max_subtopics=validated.max_subtopics,
+                max_research_iterations=validated.max_research_iterations,
                 mock_mode=mock_active,
                 errors=[f"Research execution failed: {exc}"],
             )
