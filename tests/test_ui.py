@@ -513,3 +513,81 @@ def test_partial_task_errors_displayed_alongside_successful_results(
     assert any(
         "Non-fatal Errors / Partial Failures" in exp.label for exp in at.expander
     )
+
+
+def test_onboarding_shown_when_no_session_active(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Empty dashboard should present concise onboarding guidance without crashing."""
+    monkeypatch.setenv("MOCK_MODE", "true")
+    at = AppTest.from_file(APP_PATH, default_timeout=30).run()
+
+    assert not at.exception
+    markdown_text = "\n".join(m.value for m in at.markdown)
+    assert "Welcome to ResearchPilot AI" in markdown_text
+    assert "Start Research" in markdown_text
+
+
+def test_workflow_execution_trace_for_new_reopened_and_empty_sessions(
+    monkeypatch: pytest.MonkeyPatch,
+    isolated_ui_db: Path,
+) -> None:
+    """Workflow Execution Trace should render real stage_history for new, reopened, and empty sessions."""
+    monkeypatch.setenv("MOCK_MODE", "true")
+
+    # 1. Newly completed research session
+    at = AppTest.from_file(APP_PATH, default_timeout=30).run()
+    at.text_area(key="input_research_topic").input("Cloud observability best practices")
+    at.slider(key="input_max_subtopics").set_value(2)
+    at.slider(key="input_max_iterations").set_value(0)
+    at.button[0].click().run()
+
+    assert not at.exception
+    trace_expanders = [exp for exp in at.expander if exp.label == "Workflow Execution Trace"]
+    assert len(trace_expanders) == 1
+    trace_md = "\n".join(m.value for m in trace_expanders[0].markdown)
+    trace_captions = "\n".join(c.value for c in trace_expanders[0].caption)
+    assert "Planning research (Planner Agent)" in trace_md
+    assert "`planner`" in trace_md
+    assert "Writing the final report (Report Writer Agent)" in trace_md
+    assert "Additional research rounds completed: 0" in trace_captions
+
+    # 2. Reopened historical session from SQLite (without re-running workflow)
+    repo = ResearchRepository(isolated_ui_db)
+    saved_sessions = repo.list_sessions()
+    assert len(saved_sessions) == 1
+    sid = saved_sessions[0].session_id
+
+    at_reopen = AppTest.from_file(APP_PATH, default_timeout=30).run()
+    at_reopen.sidebar.button(key=f"open_session_{sid}").click().run()
+    assert not at_reopen.exception
+    reopen_traces = [
+        exp for exp in at_reopen.expander if exp.label == "Workflow Execution Trace"
+    ]
+    assert len(reopen_traces) == 1
+    reopen_md = "\n".join(m.value for m in reopen_traces[0].markdown)
+    assert "`coordinator_research`" in reopen_md
+    assert "`fact_checker`" in reopen_md
+    assert "`report_writer`" in reopen_md
+
+    # 3. Empty or missing stage_history handled gracefully
+    at_empty = AppTest.from_file(APP_PATH, default_timeout=30).run()
+    at_empty.session_state["latest_result"] = ResearchServiceResult(
+        success=True,
+        status="completed",
+        research_topic="Missing Stage History Check",
+        research_depth="Basic",
+        stage_history=[],
+        research_iteration=0,
+    )
+    at_empty.run()
+
+    assert not at_empty.exception
+    empty_traces = [
+        exp for exp in at_empty.expander if exp.label == "Workflow Execution Trace"
+    ]
+    assert len(empty_traces) == 1
+    assert any(
+        "No workflow stage history was recorded" in item.value
+        for item in empty_traces[0].info
+    )

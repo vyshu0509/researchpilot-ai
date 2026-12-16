@@ -1,15 +1,15 @@
 # Multi-agent orchestration & LLM ecosystem
-langgraph>=1.0.0
-langchain-core
-langchain-google-genai
-langchain-tavily
+langgraph>=1.0.0,<2.0.0
+langchain-core>=1.0.0,<2.0.0
+langchain-google-genai>=4.0.0,<5.0.0
+langchain-tavily>=0.2.0,<0.3.0
 
 # Data validation & configuration
-pydantic>=2.0.0
-python-dotenv>=1.0.0
+pydantic>=2.0.0,<3.0.0
+python-dotenv>=1.0.0,<2.0.0
 
 # Web dashboard
-streamlit>=1.35.0
+streamlit>=1.35.0,<2.0.0
 
 # Automated testing
-pytest>=8.0.0
+pytest>=8.0.0,<10.0.0

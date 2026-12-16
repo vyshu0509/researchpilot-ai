@@ -1,4 +1,4 @@
-"""Streamlit entry point for ResearchPilot AI (Phase 6, Component 4: History Integration)."""
+"""Streamlit web dashboard for ResearchPilot AI multi-agent research, verification, and history."""
 
 from __future__ import annotations
 
@@ -34,6 +34,17 @@ load_dotenv()
 
 DEPTH_OPTIONS = ["Basic", "Standard", "Detailed"]
 HISTORY_PAGE_SIZE = 5
+
+_WORKFLOW_STAGE_LABELS: dict[str, str] = {
+    "initialized": "Session initialized",
+    "planner": "Planning research (Planner Agent)",
+    "coordinator_research": "Searching sources & extracting findings (Coordinator & Research Agents)",
+    "analyst": "Analysing findings (Analysis Agent)",
+    "fact_checker": "Fact-checking claims (Fact-Checking Agent)",
+    "additional_research": "Conducting additional research (Follow-up Verification)",
+    "report_writer": "Writing the final report (Report Writer Agent)",
+    "error_end": "Terminated after workflow error",
+}
 
 
 def is_mock_mode() -> bool:
@@ -477,6 +488,45 @@ def _render_partial_failed_details(result: ResearchServiceResult) -> None:
             _render_findings_tab(result.findings)
 
 
+def _render_empty_onboarding() -> None:
+    """Display concise onboarding instructions when no research session is active."""
+    with st.container(border=True):
+        st.markdown("**Welcome to ResearchPilot AI**")
+        st.markdown(
+            "ResearchPilot AI coordinates specialized LangGraph agents—**Planner**, **Coordinator**, "
+            "**Researcher**, **Analyst**, **Fact-Checker**, and **Report Writer**—to break down a "
+            "topic, collect web evidence, audit factual claims against sources, and synthesize a "
+            "citation-verified report.\n\n"
+            "1. **Enter a research topic** above and choose your depth, subtopic count, and "
+            "additional-research budget.\n"
+            "2. Click **Start Research** to watch live LangGraph stages execute (or reopen any "
+            "saved run from the **Research History** sidebar).\n"
+            "3. Inspect the structured report, findings, sources, analysis, claim verification "
+            "verdicts, and workflow trace, then export as **Markdown (.md)** or **Plain Text (.txt)**."
+        )
+
+
+def _render_workflow_trace(result: ResearchServiceResult) -> None:
+    """Display actual persisted LangGraph stage history and iteration metadata."""
+    stage_history = list(result.stage_history or [])
+    with st.expander("Workflow Execution Trace", expanded=False):
+        st.caption(
+            f"Final status: `{result.status}` | "
+            f"Additional research rounds completed: {result.research_iteration} "
+            f"(max configured: {result.max_research_iterations}) | "
+            f"Stages recorded: {len(stage_history)}"
+        )
+        if not stage_history:
+            st.info("No workflow stage history was recorded for this session.")
+            return
+
+        lines = []
+        for idx, stage in enumerate(stage_history, start=1):
+            label = _WORKFLOW_STAGE_LABELS.get(stage, stage.replace("_", " ").title())
+            lines.append(f"{idx}. **{label}** (`{stage}`)")
+        st.markdown("\n".join(lines))
+
+
 def _render_results_dashboard(report_service: ReportService) -> None:
     """Render the full Research Results Dashboard from session state."""
     persistence_error: str | None = st.session_state.get("persistence_error")
@@ -486,12 +536,14 @@ def _render_results_dashboard(report_service: ReportService) -> None:
         st.warning(persistence_error)
 
     if result is None:
+        _render_empty_onboarding()
         return
 
     st.divider()
     if not result.success:
         error_text = "; ".join(result.errors) or "Research execution failed."
         st.error(f"Research failed: {error_text}")
+        _render_workflow_trace(result)
         _render_partial_failed_details(result)
         return
 
@@ -499,6 +551,7 @@ def _render_results_dashboard(report_service: ReportService) -> None:
         f"Research completed for '{result.research_topic}' "
         f"({len(result.sources)} source(s), {len(result.findings)} finding(s))."
     )
+    _render_workflow_trace(result)
 
     if result.warnings:
         with st.expander(f"Warnings ({len(result.warnings)})", expanded=False):

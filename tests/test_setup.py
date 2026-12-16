@@ -1,7 +1,10 @@
 """Phase 2 setup verification tests."""
 
+from importlib.metadata import version as pkg_version
 from pathlib import Path
 
+from packaging.requirements import Requirement
+from packaging.version import Version
 from streamlit.testing.v1 import AppTest
 
 APP_PATH = Path(__file__).resolve().parent.parent / "app.py"
@@ -38,3 +41,21 @@ def test_minimal_streamlit_app_renders_in_mock_mode(monkeypatch, tmp_path: Path)
         assert root_db.stat().st_mtime_ns == mtime_before
     else:
         assert not root_db.exists()
+
+
+def test_requirements_constraints_match_installed_environment() -> None:
+    """Verify every dependency specifier in requirements.txt is satisfied by installed packages."""
+    req_path = APP_PATH.parent / "requirements.txt"
+    lines = [
+        line.strip()
+        for line in req_path.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    assert len(lines) == 8
+
+    for raw_req in lines:
+        req = Requirement(raw_req)
+        installed = Version(pkg_version(req.name))
+        assert req.specifier.contains(installed, prereleases=True), (
+            f"Installed {req.name}=={installed} does not satisfy '{raw_req}'"
+        )
