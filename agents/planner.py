@@ -294,9 +294,17 @@ class ResearchPlannerAgent:
             for title, rationale, queries in candidate_angles[:max_subtopics]
         ]
 
+        is_broad_query = len(research_topic.split()) <= 3 and not user_requirements.strip()
+        approach = (
+            f"Frame explicit scope for a broad topic and decompose into {len(subtopics)} "
+            f"non-overlapping subtopics at {research_depth} depth."
+            if is_broad_query
+            else f"Decompose into {len(subtopics)} non-overlapping subtopics at {research_depth} depth."
+        )
+
         return LLMResearchPlan(
             objective=objective_hint.strip()
             or f"Conduct a {research_depth.lower()} investigation of {research_topic}{req_suffix}.",
-            approach=f"Decompose into {len(subtopics)} non-overlapping subtopics at {research_depth} depth.",
+            approach=approach,
             subtopics=subtopics,
         )

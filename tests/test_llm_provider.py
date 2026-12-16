@@ -60,3 +60,64 @@ def test_llm_config_from_env_masks_secret_key(monkeypatch: pytest.MonkeyPatch) -
     config = LLMConfig.from_env()
     assert config.mock_mode is False
     assert "super-secret-test-key" not in repr(config)
+
+
+def test_get_llm_rejects_placeholder_key_and_supports_gemini_api_key_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Placeholder keys must be treated as missing, while GEMINI_API_KEY is accepted."""
+    monkeypatch.setenv("MOCK_MODE", "false")
+    monkeypatch.setenv("GOOGLE_API_KEY", "your_google_api_key_here")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+
+    config_placeholder = LLMConfig.from_env()
+    assert config_placeholder.api_key is None
+    with pytest.raises(LLMConfigurationError, match="GOOGLE_API_KEY"):
+        get_llm(config_placeholder)
+
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-gemini-fallback-key")
+    config_fallback = LLMConfig.from_env()
+    llm = get_llm(config_fallback)
+    assert type(llm).__name__ == "ChatGoogleGenerativeAI"
+
+
+def test_live_gemini_client_binds_all_agent_structured_schemas() -> None:
+    """Live ChatGoogleGenerativeAI must bind all agent Pydantic schemas offline."""
+    from pydantic import SecretStr
+
+    from agents.planner import LLMResearchPlan
+    from agents.researcher import LLMResearchFindings
+    from graph.state import AnalysisResult, FactCheckResult, FinalReport
+
+    llm = get_llm(LLMConfig(mock_mode=False, api_key=SecretStr("fake-live-key")))
+    for schema in (
+        LLMResearchPlan,
+        LLMResearchFindings,
+        AnalysisResult,
+        FactCheckResult,
+        FinalReport,
+    ):
+        runnable = llm.with_structured_output(schema)
+        assert runnable is not None
+
+
+def test_get_llm_wraps_client_initialization_errors_and_redacts_secrets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SDK initialization failures must become LLMConfigurationError without key leakage."""
+    from pydantic import SecretStr
+
+    def broken_gemini(**_kwargs):
+        raise ValueError("Invalid client config for super-secret-key-123")
+
+    monkeypatch.setattr("services.llm_provider.ChatGoogleGenerativeAI", broken_gemini)
+    config = LLMConfig(mock_mode=False, api_key=SecretStr("super-secret-key-123"))
+
+    with pytest.raises(LLMConfigurationError) as exc_info:
+        get_llm(config)
+
+    message = str(exc_info.value)
+    assert "Failed to initialize Gemini client" in message
+    assert "super-secret-key-123" not in message
+    assert "[REDACTED]" in message

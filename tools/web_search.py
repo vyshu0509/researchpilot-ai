@@ -2,15 +2,36 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
+import re
+import unicodedata
 from typing import Any, Protocol
 
 from dotenv import load_dotenv
+from langchain_core.tools import ToolException
 from langchain_tavily import TavilySearch
 from langchain_tavily._utilities import TavilySearchAPIWrapper
 from pydantic import BaseModel, Field, SecretStr
 
 from tools.source_extractor import SourceMetadata, normalize_search_results
+
+_PLACEHOLDER_TAVILY_KEYS = {"your_tavily_api_key_here"}
+
+
+def _clean_tavily_key(raw_key: str | None) -> SecretStr | None:
+    """Return a SecretStr for non-empty, non-placeholder Tavily API keys."""
+    cleaned = (raw_key or "").strip()
+    if not cleaned or cleaned.lower() in _PLACEHOLDER_TAVILY_KEYS:
+        return None
+    return SecretStr(cleaned)
+
+
+def _redact_secret(text: str, secret: str) -> str:
+    """Ensure secret values are never leaked into exception messages."""
+    if secret and secret in text:
+        return text.replace(secret, "[REDACTED]")
+    return text
 
 
 class SearchError(Exception):
@@ -48,7 +69,7 @@ class SearchConfig(BaseModel):
         return cls(
             provider=os.getenv("SEARCH_PROVIDER", "tavily").strip() or "tavily",
             mock_mode=mock_mode,
-            api_key=SecretStr(raw_key) if raw_key else None,
+            api_key=_clean_tavily_key(raw_key),
         )
 
 
@@ -74,6 +95,23 @@ class SearchProvider(Protocol):
     ) -> SearchResponse:
         """Execute a search query and return normalized SourceMetadata records."""
         ...
+
+
+def _slugify_subtopic(subtopic: str, max_length: int = 80) -> str:
+    """Create a deterministic, URL-safe, collision-resistant slug from a subtopic."""
+    normalized_space = " ".join(subtopic.split())
+    digest = hashlib.sha256(normalized_space.encode("utf-8")).hexdigest()[:8]
+
+    decomposed = unicodedata.normalize("NFKD", normalized_space)
+    without_combining = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    ascii_text = without_combining.encode("ascii", "ignore").decode("ascii").lower()
+
+    base = re.sub(r"[^a-z0-9]+", "-", ascii_text).strip("-")
+    if len(base) > max_length:
+        clipped = base[:max_length].rsplit("-", 1)[0]
+        base = clipped or base[:max_length]
+    base = base or "topic"
+    return f"{base}-{digest}"
 
 
 class MockSearchProvider:
@@ -110,7 +148,7 @@ class MockSearchProvider:
 
         raw = self.custom_results.get(query)
         if raw is None:
-            slug = "-".join(word.lower() for word in subtopic.split()[:4] if word.isalnum()) or "topic"
+            slug = _slugify_subtopic(subtopic)
             raw = [
                 {
                     "title": f"{subtopic}: Empirical Findings and Industry Survey",
@@ -152,20 +190,48 @@ class TavilySearchProvider:
     """Web search provider backed by the official langchain-tavily integration."""
 
     def __init__(self, config: SearchConfig, tool: Any | None = None) -> None:
+        self._secret_value = (
+            config.api_key.get_secret_value().strip() if config.api_key is not None else ""
+        )
         if tool is not None:
             self._tool = tool
         else:
-            if config.api_key is None or not config.api_key.get_secret_value():
+            if (
+                not self._secret_value
+                or self._secret_value.lower() in _PLACEHOLDER_TAVILY_KEYS
+            ):
                 raise SearchConfigurationError(
                     "TAVILY_API_KEY is missing. Set TAVILY_API_KEY in .env or enable MOCK_MODE=true."
                 )
-            wrapper = TavilySearchAPIWrapper(tavily_api_key=config.api_key)
-            self._tool = TavilySearch(
-                max_results=config.max_results,
-                topic="general",
-                search_depth=config.search_depth,
-                api_wrapper=wrapper,
-            )
+            try:
+                wrapper = TavilySearchAPIWrapper(tavily_api_key=config.api_key)
+                self._tool = TavilySearch(
+                    max_results=config.max_results,
+                    topic="general",
+                    search_depth=config.search_depth,
+                    api_wrapper=wrapper,
+                )
+            except Exception as exc:
+                safe_msg = _redact_secret(str(exc), self._secret_value)
+                raise SearchConfigurationError(
+                    f"Failed to initialize Tavily search client: {safe_msg}"
+                ) from exc
+
+    def _classify_error(self, message: str) -> SearchError:
+        """Map raw Tavily errors into explicit SearchError subclasses without leaking keys."""
+        safe_msg = _redact_secret(message, self._secret_value)
+        lower = safe_msg.lower()
+        if "429" in lower or "rate limit" in lower or "quota" in lower:
+            return SearchRateLimitError(f"Tavily rate limit reached: {safe_msg}")
+        if (
+            "401" in lower
+            or "403" in lower
+            or "unauthorized" in lower
+            or "invalid api key" in lower
+            or "api key" in lower
+        ):
+            return SearchConfigurationError(f"Tavily authentication failed: {safe_msg}")
+        return SearchServiceError(f"Tavily search request failed: {safe_msg}")
 
     def search(
         self,
@@ -180,15 +246,20 @@ class TavilySearchProvider:
 
         try:
             payload = self._tool.invoke({"query": query})
-        except Exception as exc:
+        except ToolException as exc:
             message = str(exc)
-            lower = message.lower()
-            if "429" in lower or "rate limit" in lower or "quota" in lower:
-                raise SearchRateLimitError(f"Tavily rate limit reached: {message}") from exc
-            raise SearchServiceError(f"Tavily search request failed: {message}") from exc
+            if "no search results found" in message.lower():
+                return SearchResponse(
+                    query=query, subtopic=subtopic, provider="tavily", sources=[]
+                )
+            raise self._classify_error(message) from exc
+        except Exception as exc:
+            raise self._classify_error(str(exc)) from exc
 
         raw_results: list[dict[str, Any]]
         if isinstance(payload, dict):
+            if payload.get("error") is not None:
+                raise self._classify_error(str(payload["error"]))
             raw_results = list(payload.get("results", []))
         elif isinstance(payload, list):
             raw_results = payload

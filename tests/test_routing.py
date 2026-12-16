@@ -169,6 +169,19 @@ def test_fact_checker_real_mock_output_triggers_additional_research_then_stops()
     assert route_after_fact_check(state) == ROUTE_REPORT_WRITER
 
 
+def test_fact_checker_failure_skips_additional_research() -> None:
+    """Fact-checker execution failures must route to report_writer, not additional_research."""
+    state = create_initial_state(research_topic="AI Testing", max_research_iterations=2)
+    state["research_iteration"] = 0
+    state["fact_check_failed"] = True
+    # Even if stale flags existed, fact_check_failed must stop an unnecessary research loop
+    state["needs_additional_research"] = True
+    state["additional_queries"] = ["stale query"]
+    state["fact_checks"] = FactCheckResult(insufficient_evidence=False, followup_queries=[])
+
+    assert route_after_fact_check(state) == ROUTE_REPORT_WRITER
+
+
 def test_missing_or_invalid_state_routes_to_error_end() -> None:
     """Invalid topics, missing plans, or empty subtopic queries must terminate at error_end."""
     bad_state = create_initial_state(research_topic="Valid Topic")

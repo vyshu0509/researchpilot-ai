@@ -47,6 +47,7 @@ class ReportWriterAgent:
         sources: list[SourceMetadata] | None = None,
         analysis: AnalysisResult | None = None,
         fact_checks: FactCheckResult | None = None,
+        fact_check_failed: bool = False,
     ) -> ReportWriterOutput:
         """Generate a citation-verified FinalReport from collected workflow artifacts."""
         clean_topic = research_topic.strip() or "Research Report"
@@ -76,12 +77,14 @@ class ReportWriterAgent:
             sources=source_list,
             analysis=analysis,
             fact_checks=fact_checks,
+            fact_check_failed=fact_check_failed,
         )
 
         finalized, citation_warnings = self._validate_and_finalize_report(
             raw_report=raw_report,
             sources=source_list,
             fact_checks=fact_checks,
+            fact_check_failed=fact_check_failed,
         )
         warnings.extend(citation_warnings)
 
@@ -101,6 +104,7 @@ class ReportWriterAgent:
             sources=list(state.get("sources") or []),
             analysis=state.get("analysis"),
             fact_checks=state.get("fact_checks"),
+            fact_check_failed=bool(state.get("fact_check_failed", False)),
         )
         return {
             "final_report": output.report,
@@ -120,6 +124,7 @@ class ReportWriterAgent:
         sources: list[SourceMetadata],
         analysis: AnalysisResult | None,
         fact_checks: FactCheckResult | None,
+        fact_check_failed: bool = False,
     ) -> tuple[FinalReport, list[str]]:
         """Invoke the LLM (or deterministic Mock Mode writer) to draft FinalReport."""
         if isinstance(self.llm, MockChatModel) and self.llm.structured_responder is None:
@@ -132,6 +137,7 @@ class ReportWriterAgent:
                     sources=sources,
                     analysis=analysis,
                     fact_checks=fact_checks,
+                    fact_check_failed=fact_check_failed,
                 ),
                 [],
             )
@@ -144,6 +150,7 @@ class ReportWriterAgent:
             sources=sources,
             analysis=analysis,
             fact_checks=fact_checks,
+            fact_check_failed=fact_check_failed,
         )
         try:
             structured_llm = self.llm.with_structured_output(FinalReport)
@@ -160,6 +167,7 @@ class ReportWriterAgent:
                 sources=sources,
                 analysis=analysis,
                 fact_checks=fact_checks,
+                fact_check_failed=fact_check_failed,
                 extra_limitation=(
                     "Automated narrative drafting encountered an LLM error; "
                     "a structured fallback report was compiled directly from verified evidence."
@@ -172,6 +180,7 @@ class ReportWriterAgent:
         raw_report: FinalReport,
         sources: list[SourceMetadata],
         fact_checks: FactCheckResult | None,
+        fact_check_failed: bool = False,
     ) -> tuple[FinalReport, list[str]]:
         """Strip unverified [S#] citations and rebuild References strictly from real sources."""
         valid_ids = {src.source_id for src in sources}
@@ -207,7 +216,14 @@ class ReportWriterAgent:
             if (cleaned := clean_citations(item))
         ]
 
-        if fact_checks and fact_checks.insufficient_evidence:
+        if fact_check_failed:
+            verification_note = (
+                "Automated fact verification could not be completed due to an execution error; "
+                "claims remain unverified by the Fact-Checking Agent."
+            )
+            if not any("fact verification could not be completed" in lim.lower() for lim in clean_limitations):
+                clean_limitations.append(verification_note)
+        elif fact_checks and fact_checks.insufficient_evidence:
             evidence_note = (
                 "Fact-checking flagged insufficient evidence for one or more claims; "
                 "additional verification is recommended."
@@ -285,6 +301,7 @@ class ReportWriterAgent:
         analysis: AnalysisResult | None,
         fact_checks: FactCheckResult | None,
         extra_limitation: str | None = None,
+        fact_check_failed: bool = False,
     ) -> FinalReport:
         """Deterministically assemble a complete, verifiable Markdown report."""
         title = f"Research Report: {research_topic}"
@@ -315,7 +332,12 @@ class ReportWriterAgent:
                 f"This report synthesizes evidence on '{research_topic}' across "
                 f"{len(sources)} retrieved source(s) and {len(findings)} finding(s) {lead_cites}. "
             )
-            if fact_checks and fact_checks.claim_checks:
+            if fact_check_failed:
+                executive_summary += (
+                    "Automated fact verification could not be completed due to an execution error; "
+                    "collected claims remain unverified."
+                )
+            elif fact_checks and fact_checks.claim_checks:
                 executive_summary += (
                     f"Verification classified {supported_count} claim(s) as supported, "
                     f"{partial_count} as partially supported, {conflict_count} with conflicting evidence, "
@@ -362,6 +384,7 @@ class ReportWriterAgent:
                 ordered_subtopics.append(sub_name)
 
         if ordered_subtopics:
+            rendered_bullets: set[tuple[str, tuple[str, ...]]] = set()
             for sub_name in ordered_subtopics:
                 sections.extend(["", f"## {sub_name}", ""])
                 sub_findings = findings_by_subtopic.get(sub_name, [])
@@ -371,7 +394,20 @@ class ReportWriterAgent:
                     )
                     continue
                 for item in sub_findings:
-                    cites = "".join(f"[{sid}]" for sid in item.source_ids if sid in valid_ids)
+                    valid_cites = [sid for sid in item.source_ids if sid in valid_ids]
+                    cites = "".join(f"[{sid}]" for sid in valid_cites)
+                    bullet_key = (
+                        " ".join(item.summary.split()).casefold(),
+                        tuple(sorted(set(valid_cites))),
+                    )
+                    if bullet_key in rendered_bullets:
+                        if cites:
+                            sections.append(
+                                f"- Corroborating evidence for **{sub_name}** draws on shared "
+                                f"source(s) {cites} already synthesized in an earlier section."
+                            )
+                        continue
+                    rendered_bullets.add(bullet_key)
                     cite_suffix = f" {cites}" if cites else ""
                     sections.append(f"- {item.summary}{cite_suffix}")
 
@@ -381,8 +417,17 @@ class ReportWriterAgent:
             for insight in analysis.key_insights:
                 sections.append(f"- {insight}")
         elif findings:
+            seen_key_findings: set[tuple[str, tuple[str, ...]]] = set()
             for item in findings:
-                cites = "".join(f"[{sid}]" for sid in item.source_ids if sid in valid_ids)
+                valid_cites = [sid for sid in item.source_ids if sid in valid_ids]
+                kf_key = (
+                    " ".join(item.summary.split()).casefold(),
+                    tuple(sorted(set(valid_cites))),
+                )
+                if kf_key in seen_key_findings:
+                    continue
+                seen_key_findings.add(kf_key)
+                cites = "".join(f"[{sid}]" for sid in valid_cites)
                 cite_suffix = f" {cites}" if cites else ""
                 sections.append(f"- **{item.subtopic}:** {item.summary}{cite_suffix}")
         else:
@@ -399,7 +444,13 @@ class ReportWriterAgent:
             sections.extend(f"- {item}" for item in analysis.disagreements)
             sections.append("")
 
-        if fact_checks and fact_checks.claim_checks:
+        if fact_check_failed:
+            sections.append("### Claim Verification Status")
+            sections.append(
+                "- **[Verification incomplete]** Automated fact verification could not be completed "
+                "due to an execution error; collected claims remain unverified and must not be treated as confirmed."
+            )
+        elif fact_checks and fact_checks.claim_checks:
             sections.append("### Claim Verification Status")
             for chk in fact_checks.claim_checks:
                 cites = "".join(
@@ -417,6 +468,11 @@ class ReportWriterAgent:
         limitations: list[str] = []
         if extra_limitation:
             limitations.append(extra_limitation)
+        if fact_check_failed:
+            limitations.append(
+                "Automated fact verification could not be completed due to an execution error; "
+                "claims were not verified by the Fact-Checking Agent."
+            )
         if analysis:
             limitations.extend(analysis.research_gaps)
         if fact_checks:

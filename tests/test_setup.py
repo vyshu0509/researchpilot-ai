@@ -18,10 +18,23 @@ def test_core_dependencies_importable() -> None:
     import streamlit  # noqa: F401
 
 
-def test_minimal_streamlit_app_renders_in_mock_mode(monkeypatch) -> None:
-    """Verify the Phase 2 Streamlit app runs and shows Mock Mode by default."""
+def test_minimal_streamlit_app_renders_in_mock_mode(monkeypatch, tmp_path: Path) -> None:
+    """Verify the Streamlit app runs in Mock Mode using an isolated temporary database."""
+    temp_db = tmp_path / "setup_test.db"
+    root_db = APP_PATH.parent / "researchpilot.db"
+    existed_before = root_db.exists()
+    mtime_before = root_db.stat().st_mtime_ns if existed_before else None
+
     monkeypatch.setenv("MOCK_MODE", "true")
+    monkeypatch.setenv("DATABASE_PATH", str(temp_db))
+
     at = AppTest.from_file(APP_PATH, default_timeout=30).run()
     assert not at.exception
     assert at.title[0].value == "ResearchPilot AI"
     assert at.metric[0].value == "Mock Mode"
+    assert temp_db.exists()
+
+    if existed_before:
+        assert root_db.stat().st_mtime_ns == mtime_before
+    else:
+        assert not root_db.exists()

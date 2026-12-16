@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import os
 from typing import Any, Callable, Iterator
 
 from pydantic import BaseModel, Field
@@ -17,6 +19,7 @@ from graph.state import (
     ResearchState,
     SubtopicPlan,
     WorkflowStatus,
+    _merge_findings,
     _merge_sources,
     _merge_unique_strings,
     create_initial_state,
@@ -38,7 +41,6 @@ _STAGE_LABELS: dict[str, str] = {
 
 _LIST_APPEND_FIELDS = {
     "research_outputs",
-    "findings",
     "stage_history",
     "errors",
     "warnings",
@@ -115,6 +117,8 @@ def _apply_state_update(state: ResearchState, update: dict[str, Any]) -> None:
     for key, value in update.items():
         if key == "sources":
             state["sources"] = _merge_sources(state["sources"], list(value))
+        elif key == "findings":
+            state["findings"] = _merge_findings(state["findings"], list(value))
         elif key == "search_queries":
             state["search_queries"] = _merge_unique_strings(
                 state["search_queries"], list(value)
@@ -141,6 +145,7 @@ class ResearchService:
         self._workflow = workflow
         self.max_retries = max_retries
         self.max_results_per_query = max_results_per_query
+        self._compiled_cache: tuple[tuple[Any, ...], Any] | None = None
 
     @staticmethod
     def validate_input(
@@ -164,15 +169,58 @@ class ResearchService:
         """Return True when either LLM or Search configuration is running in Mock Mode."""
         return LLMConfig.from_env().mock_mode or SearchConfig.from_env().mock_mode
 
+    @staticmethod
+    def _fingerprint_secret(value: str | None) -> str | None:
+        """Return a deterministic SHA-256 digest so raw secrets are never retained in cache keys."""
+        if value is None:
+            return None
+        return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
     def _resolve_workflow(self) -> Any:
-        """Return an injected workflow or compile one using configured providers."""
+        """Return an injected workflow or compile/reuse one using configured providers."""
         if self._workflow is not None:
             return self._workflow
-        return build_research_workflow(
+        env_sig = (
+            os.getenv("MOCK_MODE"),
+            os.getenv("LLM_PROVIDER"),
+            os.getenv("GEMINI_MODEL"),
+            self._fingerprint_secret(os.getenv("GOOGLE_API_KEY")),
+            self._fingerprint_secret(os.getenv("GEMINI_API_KEY")),
+            os.getenv("SEARCH_PROVIDER"),
+            self._fingerprint_secret(os.getenv("TAVILY_API_KEY")),
+        )
+        cache_key = (
+            id(build_research_workflow),
+            id(self.llm) if self.llm is not None else None,
+            id(self.search_provider) if self.search_provider is not None else None,
+            self.max_retries,
+            self.max_results_per_query,
+            env_sig,
+        )
+        if self._compiled_cache is not None and self._compiled_cache[0] == cache_key:
+            return self._compiled_cache[1]
+        compiled = build_research_workflow(
             llm=self.llm,
             search_provider=self.search_provider,
             max_retries=self.max_retries,
             max_results_per_query=self.max_results_per_query,
+        )
+        self._compiled_cache = (cache_key, compiled)
+        return compiled
+
+    @staticmethod
+    def _build_error_progress_event(message: str) -> ResearchProgressEvent:
+        """Build a terminal failed progress event matching the error_end workflow contract."""
+        return ResearchProgressEvent(
+            node="error_end",
+            stage_label=_STAGE_LABELS["error_end"],
+            status="failed",
+            update={
+                "status": "failed",
+                "current_stage": "error_end",
+                "stage_history": ["error_end"],
+                "errors": [message],
+            },
         )
 
     def stream_progress(
@@ -185,7 +233,17 @@ class ResearchService:
         max_subtopics: int = 4,
         max_research_iterations: int = 1,
     ) -> Iterator[ResearchProgressEvent]:
-        """Yield real progress events from stream_research() as workflow nodes finish."""
+        """Yield real progress events from stream_research() as workflow nodes finish.
+
+        Error-handling contract:
+        - Input validation errors (`ValidationError` / `ValueError`) raise before streaming.
+        - Expected configuration and workflow initialization failures (`LLMProviderError`,
+          `SearchError`, and initialization-time `ValueError`, `RuntimeError`, or `OSError`)
+          yield a terminal `ResearchProgressEvent` with `node="error_end"`,
+          `status="failed"`, and `update["errors"]` populated, then stop.
+        - Unexpected programming errors (such as `TypeError`, `AttributeError`, or `KeyError`)
+          are never silently swallowed and propagate to the caller.
+        """
         validated = self._coerce_input(
             research_input=research_input,
             research_topic=research_topic,
@@ -194,15 +252,27 @@ class ResearchService:
             max_subtopics=max_subtopics,
             max_research_iterations=max_research_iterations,
         )
-        compiled = self._resolve_workflow()
-        for event in stream_research(research_input=validated, workflow=compiled):
-            for node_name, update in event.items():
-                yield ResearchProgressEvent(
-                    node=node_name,
-                    stage_label=_STAGE_LABELS.get(node_name, node_name.replace("_", " ").title()),
-                    status=str(update.get("status", "running")),
-                    update=dict(update),
-                )
+        try:
+            compiled = self._resolve_workflow()
+            if compiled is None or not hasattr(compiled, "stream"):
+                raise RuntimeError("Workflow initialization did not return a streamable graph.")
+        except (LLMProviderError, SearchError, ValueError, RuntimeError, OSError) as exc:
+            yield self._build_error_progress_event(f"Research initialization failed: {exc}")
+            return
+
+        try:
+            for event in stream_research(research_input=validated, workflow=compiled):
+                for node_name, update in event.items():
+                    yield ResearchProgressEvent(
+                        node=node_name,
+                        stage_label=_STAGE_LABELS.get(
+                            node_name, node_name.replace("_", " ").title()
+                        ),
+                        status=str(update.get("status", "running")),
+                        update=dict(update),
+                    )
+        except (LLMProviderError, SearchError) as exc:
+            yield self._build_error_progress_event(f"Research execution failed: {exc}")
 
     def _detect_mock_mode(self) -> bool:
         """Return True when either LLM or Search uses Mock Mode."""

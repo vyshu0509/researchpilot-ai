@@ -269,3 +269,39 @@ def test_report_writer_run_on_state_updates_research_state() -> None:
     assert update["current_stage"] == "report_writer"
     assert update["stage_history"] == ["report_writer"]
     assert update["errors"] == []
+
+
+def test_report_writer_avoids_verbatim_repeated_bullets_across_subtopics() -> None:
+    """Identical finding bullets reused across subtopics should cross-reference rather than copy-paste verbatim."""
+    sources = _sample_sources()[:1]
+    plan = ResearchPlan(
+        objective="Check non-repetition",
+        subtopics=[
+            SubtopicPlan(title="Subtopic A", search_queries=["q1"]),
+            SubtopicPlan(title="Subtopic B", search_queries=["q2"]),
+        ],
+    )
+    repeated = "AI tools reduced boilerplate coding time in controlled trials."
+    findings = [
+        ResearchFinding(subtopic="Subtopic A", summary=repeated, source_ids=["S1"]),
+        ResearchFinding(subtopic="Subtopic B", summary=repeated, source_ids=["S1"]),
+        ResearchFinding(
+            subtopic="Subtopic B",
+            summary="Distinct verification nuance from the same source.",
+            source_ids=["S1"],
+        ),
+    ]
+
+    output = ReportWriterAgent(llm=MockChatModel()).run(
+        research_topic="AI Boilerplate",
+        research_plan=plan,
+        findings=findings,
+        sources=sources,
+    )
+
+    md = output.report.markdown_content
+    subtopics_part, key_findings_part = md.split("## Key Findings", maxsplit=1)
+    assert subtopics_part.count(repeated) == 1
+    assert key_findings_part.count(repeated) == 1
+    assert "Corroborating evidence for **Subtopic B**" in subtopics_part
+    assert "Distinct verification nuance from the same source. [S1]" in subtopics_part

@@ -242,6 +242,7 @@ class CoordinatorAgent:
                 remapped_sources.append(updated_src)
 
             remapped_findings: list[ResearchFinding] = []
+            seen_in_subtopic: dict[tuple[str, str], ResearchFinding] = {}
             for finding in output.findings:
                 mapped_ids: list[str] = []
                 for sid in finding.source_ids:
@@ -249,9 +250,23 @@ class CoordinatorAgent:
                     if mapped_id and mapped_id not in mapped_ids:
                         mapped_ids.append(mapped_id)
                 if mapped_ids:
-                    remapped = finding.model_copy(update={"source_ids": mapped_ids})
-                    remapped_findings.append(remapped)
-                    canonical_findings.append(remapped)
+                    norm_summary = " ".join(finding.summary.split()).casefold()
+                    dedup_key = (finding.subtopic.strip().casefold(), norm_summary)
+                    existing_item = seen_in_subtopic.get(dedup_key)
+                    if existing_item is not None:
+                        combined_ids = list(dict.fromkeys(existing_item.source_ids + mapped_ids))
+                        updated_existing = existing_item.model_copy(
+                            update={"source_ids": combined_ids}
+                        )
+                        seen_in_subtopic[dedup_key] = updated_existing
+                        idx = remapped_findings.index(existing_item)
+                        remapped_findings[idx] = updated_existing
+                    else:
+                        remapped = finding.model_copy(update={"source_ids": mapped_ids})
+                        seen_in_subtopic[dedup_key] = remapped
+                        remapped_findings.append(remapped)
+
+            canonical_findings.extend(remapped_findings)
 
             canonical_outputs.append(
                 output.model_copy(

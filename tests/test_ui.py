@@ -470,3 +470,46 @@ def test_workflow_failure_displays_friendly_error(
     assert not at.exception
     assert len(at.error) == 1
     assert "GOOGLE_API_KEY" in at.error[0].value
+
+
+def test_partial_task_errors_displayed_alongside_successful_results(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When success=True and errors exist, partial errors and warnings display distinctly."""
+    monkeypatch.setenv("MOCK_MODE", "true")
+    at = AppTest.from_file(APP_PATH, default_timeout=30).run()
+
+    at.session_state["latest_result"] = ResearchServiceResult(
+        success=True,
+        status="completed",
+        research_topic="Partial Failure Visibility",
+        research_depth="Standard",
+        sources=[
+            SourceMetadata(
+                source_id="S1",
+                title="Healthy Subtopic Source",
+                url="https://example.org/healthy",
+                publisher="example.org",
+                retrieved_info="Valid evidence from healthy branch.",
+                subtopic="Healthy Subtopic",
+            )
+        ],
+        findings=[
+            ResearchFinding(
+                subtopic="Healthy Subtopic",
+                summary="Supported finding from healthy branch.",
+                source_ids=["S1"],
+            )
+        ],
+        warnings=["Subtopic 1 returned fewer sources than expected."],
+        errors=["Task T2 ('Productivity') failed: 429 rate limit."],
+    )
+    at.run()
+
+    assert not at.exception
+    assert len(at.success) == 1
+    assert any("fewer sources" in w.value for w in at.warning)
+    assert any("429 rate limit" in e.value for e in at.error)
+    assert any(
+        "Non-fatal Errors / Partial Failures" in exp.label for exp in at.expander
+    )

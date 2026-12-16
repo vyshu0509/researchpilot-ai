@@ -67,6 +67,7 @@ class ResearchRepository:
 
     def __init__(self, db_path: Path | str | None = None) -> None:
         self.db_path = db_path
+        self._report_service = ReportService()
         initialize_database(self.db_path)
 
     def save_session(
@@ -120,7 +121,7 @@ class ResearchRepository:
 
         report_word_count = 0
         if result.final_report is not None:
-            plain_text = ReportService().to_plain_text(
+            plain_text = self._report_service.to_plain_text(
                 result.final_report,
                 sources=result.sources,
             )
@@ -182,43 +183,49 @@ class ResearchRepository:
                     ),
                 )
 
-                for order, src in enumerate(result.sources):
-                    conn.execute(
+                if result.sources:
+                    conn.executemany(
                         """
                         INSERT INTO sources (
                             session_id, source_id, source_order, title, url,
                             publisher, published_date, retrieved_info, subtopic
                         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
                         """,
-                        (
-                            sid,
-                            src.source_id,
-                            order,
-                            src.title,
-                            src.url,
-                            src.publisher,
-                            src.published_date,
-                            src.retrieved_info,
-                            src.subtopic,
-                        ),
+                        [
+                            (
+                                sid,
+                                src.source_id,
+                                order,
+                                src.title,
+                                src.url,
+                                src.publisher,
+                                src.published_date,
+                                src.retrieved_info,
+                                src.subtopic,
+                            )
+                            for order, src in enumerate(result.sources)
+                        ],
                     )
 
-                for order, finding in enumerate(result.findings):
-                    conn.execute(
+                if result.findings:
+                    conn.executemany(
                         """
                         INSERT INTO findings (
                             session_id, finding_order, subtopic, summary,
                             source_ids_json, confidence_note
                         ) VALUES (?, ?, ?, ?, ?, ?);
                         """,
-                        (
-                            sid,
-                            order,
-                            finding.subtopic,
-                            finding.summary,
-                            json.dumps(finding.source_ids),
-                            finding.confidence_note,
-                        ),
+                        [
+                            (
+                                sid,
+                                order,
+                                finding.subtopic,
+                                finding.summary,
+                                json.dumps(finding.source_ids),
+                                finding.confidence_note,
+                            )
+                            for order, finding in enumerate(result.findings)
+                        ],
                     )
 
                 if result.analysis is not None:

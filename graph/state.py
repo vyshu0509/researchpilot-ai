@@ -57,6 +57,42 @@ def _merge_sources(
     return merged
 
 
+def _merge_findings(
+    existing: list[ResearchFinding],
+    incoming: list[ResearchFinding],
+) -> list[ResearchFinding]:
+    """Merge findings while preserving distinct subtopics/perspectives and dropping redundant repeats."""
+    merged = list(existing)
+    seen_summary_sources = {
+        (" ".join(item.summary.split()).casefold(), tuple(sorted(set(item.source_ids))))
+        for item in existing
+    }
+    seen_exact = {
+        (
+            item.subtopic.strip().casefold(),
+            " ".join(item.summary.split()).casefold(),
+            tuple(sorted(set(item.source_ids))),
+        )
+        for item in existing
+    }
+    for item in incoming:
+        sub_key = item.subtopic.strip().casefold()
+        norm_summary = " ".join(item.summary.split()).casefold()
+        src_key = tuple(sorted(set(item.source_ids)))
+        exact_key = (sub_key, norm_summary, src_key)
+        summary_src_key = (norm_summary, src_key)
+
+        if exact_key in seen_exact:
+            continue
+        if sub_key.startswith("follow-up verification") and summary_src_key in seen_summary_sources:
+            continue
+
+        seen_exact.add(exact_key)
+        seen_summary_sources.add(summary_src_key)
+        merged.append(item)
+    return merged
+
+
 class SubtopicPlan(BaseModel):
     """A single planned research subtopic with its targeted search queries."""
 
@@ -162,11 +198,12 @@ class ResearchState(TypedDict):
     # Research outputs (reducers allow parallel ResearchAgent nodes to merge cleanly)
     research_outputs: Annotated[list[ResearchOutput], operator.add]
     sources: Annotated[list[SourceMetadata], _merge_sources]
-    findings: Annotated[list[ResearchFinding], operator.add]
+    findings: Annotated[list[ResearchFinding], _merge_findings]
 
     # Analysis and verification
     analysis: AnalysisResult | None
     fact_checks: FactCheckResult | None
+    fact_check_failed: bool
     research_iteration: int
     needs_additional_research: bool
     additional_queries: list[str]
@@ -210,6 +247,7 @@ def create_initial_state(
         findings=[],
         analysis=None,
         fact_checks=None,
+        fact_check_failed=False,
         research_iteration=0,
         needs_additional_research=False,
         additional_queries=[],

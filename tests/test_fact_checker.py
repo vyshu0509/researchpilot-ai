@@ -207,22 +207,34 @@ def test_fact_checker_handles_empty_inputs_without_calling_llm() -> None:
 
 
 def test_fact_checker_handles_llm_failure_gracefully() -> None:
-    """LLM failures should be recorded in errors with insufficient_evidence=True fallback."""
+    """LLM failures should set verification_failed=True without triggering follow-up research."""
 
     def failing_llm(_schema, _prompt):
         raise RuntimeError("API timeout")
 
     agent = FactCheckerAgent(llm=MockChatModel(structured_responder=failing_llm))
+    sources = _sample_sources()
+    findings = [ResearchFinding(subtopic="Productivity", summary="Claim", source_ids=["S1"])]
     output = agent.run(
-        findings=[ResearchFinding(subtopic="Productivity", summary="Claim", source_ids=["S1"])],
-        sources=_sample_sources(),
+        findings=findings,
+        sources=sources,
         research_topic="AI Productivity",
     )
 
     assert len(output.errors) == 1
     assert "API timeout" in output.errors[0]
-    assert output.fact_checks.insufficient_evidence is True
-    assert len(output.fact_checks.followup_queries) >= 1
+    assert output.verification_failed is True
+    assert output.fact_checks.insufficient_evidence is False
+    assert output.fact_checks.followup_queries == []
+    assert any("could not be completed" in w.lower() for w in output.warnings)
+
+    state = create_initial_state(research_topic="AI Productivity")
+    state["sources"] = sources
+    state["findings"] = findings
+    state_update = agent.run_on_state(state)
+    assert state_update["fact_check_failed"] is True
+    assert state_update["needs_additional_research"] is False
+    assert state_update["additional_queries"] == []
 
 
 def test_fact_checker_run_on_state_updates_research_state() -> None:
@@ -247,3 +259,81 @@ def test_fact_checker_run_on_state_updates_research_state() -> None:
     assert update["current_stage"] == "fact_checker"
     assert update["stage_history"] == ["fact_checker"]
     assert update["errors"] == []
+
+
+def test_mock_mode_detects_cross_source_contradictions_without_mislabelling_caveats() -> None:
+    """Explicit contradictions across single-source findings in the same subtopic trigger Conflicting evidence."""
+    sources = [
+        SourceMetadata(
+            source_id="S1",
+            title="Microservices Velocity Report",
+            url="https://metrics.example.org/vel",
+            publisher="metrics.example.org",
+            published_date="2026-02-01",
+            retrieved_info="Microservices deployment frequency rose by 35 percent across enterprise teams.",
+            subtopic="Productivity",
+        ),
+        SourceMetadata(
+            source_id="S2",
+            title="Microservices Overhead Audit",
+            url="https://audit.example.edu/over",
+            publisher="audit.example.edu",
+            published_date="2026-03-01",
+            retrieved_info="Audit found contradictory productivity outcomes and cross-team deployment delays.",
+            subtopic="Productivity",
+        ),
+    ]
+    findings = [
+        ResearchFinding(
+            subtopic="Productivity",
+            summary="Microservices deployment frequency rose by 35 percent.",
+            source_ids=["S1"],
+        ),
+        ResearchFinding(
+            subtopic="Productivity",
+            summary="Audit found contradictory productivity outcomes and deployment delays.",
+            source_ids=["S2"],
+        ),
+    ]
+    analysis = AnalysisResult(
+        disagreements=["Sources disagree: velocity rose [S1] versus contradictory delays [S2]."]
+    )
+
+    output = FactCheckerAgent(llm=MockChatModel()).run(
+        findings=findings,
+        sources=sources,
+        analysis=analysis,
+        research_topic="Microservices productivity",
+    )
+
+    statuses = [c.status for c in output.fact_checks.claim_checks]
+    assert "Conflicting evidence" in statuses
+    conflict_check = next(c for c in output.fact_checks.claim_checks if c.status == "Conflicting evidence")
+    assert set(conflict_check.supporting_source_ids) == {"S1", "S2"}
+
+
+def test_enforce_evidence_rules_downgrades_conflicting_claim_with_no_valid_sources() -> None:
+    """A Conflicting evidence claim backed only by invalid source IDs must become Unsupported."""
+
+    def bad_conflict_llm(_schema, _prompt):
+        return FactCheckResult(
+            claim_checks=[
+                ClaimVerification(
+                    claim="Fabricated contradiction backed only by S99.",
+                    status="Conflicting evidence",
+                    supporting_source_ids=["S99"],
+                )
+            ]
+        )
+
+    agent = FactCheckerAgent(llm=MockChatModel(structured_responder=bad_conflict_llm))
+    output = agent.run(
+        findings=[
+            ResearchFinding(subtopic="Productivity", summary="Routine task speed improved.", source_ids=["S1"])
+        ],
+        sources=_sample_sources()[:1],
+        research_topic="AI Coding",
+    )
+
+    assert output.fact_checks.claim_checks[0].status == "Unsupported"
+    assert output.fact_checks.claim_checks[0].supporting_source_ids == []

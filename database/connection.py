@@ -140,7 +140,8 @@ def get_database_path(db_path: Path | str | None = None) -> Path:
     if db_path is not None:
         raw = str(db_path).strip()
     else:
-        load_dotenv()
+        if "DATABASE_PATH" not in os.environ:
+            load_dotenv()
         raw = os.getenv("DATABASE_PATH", DEFAULT_DATABASE_PATH).strip() or DEFAULT_DATABASE_PATH
 
     if not raw:
@@ -154,7 +155,7 @@ def create_connection(
 ) -> sqlite3.Connection:
     """Open a SQLite connection with Row factory and PRAGMA foreign_keys enabled."""
     resolved = get_database_path(db_path)
-    if str(resolved) != ":memory:":
+    if str(resolved) != ":memory:" and not resolved.parent.exists():
         resolved.parent.mkdir(parents=True, exist_ok=True)
 
     try:

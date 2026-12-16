@@ -323,8 +323,8 @@ def _render_executive_summary_and_downloads(
     st.write(package.executive_summary)
 
     base_name = package.research_topic or package.title
-    md_text = report_service.to_markdown(result)
-    txt_text = report_service.to_plain_text(result)
+    md_text = package.markdown_content.rstrip() + "\n"
+    txt_text = package.plain_text_content.rstrip() + "\n"
     md_filename = report_service.sanitize_filename(base_name, extension="md")
     txt_filename = report_service.sanitize_filename(base_name, extension="txt")
 
@@ -504,6 +504,14 @@ def _render_results_dashboard(report_service: ReportService) -> None:
         with st.expander(f"Warnings ({len(result.warnings)})", expanded=False):
             for warn in result.warnings:
                 st.warning(warn)
+
+    if result.errors:
+        with st.expander(
+            f"Non-fatal Errors / Partial Failures ({len(result.errors)})",
+            expanded=True,
+        ):
+            for err in result.errors:
+                st.error(err)
 
     package: ReportPackage | None = None
     try:

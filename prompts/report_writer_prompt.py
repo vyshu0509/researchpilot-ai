@@ -39,6 +39,7 @@ def build_report_writer_messages(
     sources: list[SourceMetadata] | None = None,
     analysis: AnalysisResult | None = None,
     fact_checks: FactCheckResult | None = None,
+    fact_check_failed: bool = False,
 ) -> list[tuple[str, str]]:
     """Build system and user messages for the Report Writer Agent."""
     req_text = user_requirements.strip() or "None provided."
@@ -86,7 +87,16 @@ def build_report_writer_messages(
     else:
         analysis_block = "No analysis provided."
 
-    if fact_checks is not None:
+    if fact_check_failed:
+        weak_list = fact_checks.weak_or_outdated_sources if fact_checks is not None else []
+        fact_check_block = (
+            "Verification Status: FAILED (automated fact-checking could not be completed due to an execution error).\n"
+            "IMPORTANT: Do NOT present claims as verified or as having sufficient evidence. "
+            "Explicitly state in the Executive Summary, Evidence Verification section, and Limitations "
+            "that automated fact verification could not be completed.\n"
+            f"Weak/Outdated Sources: {weak_list}"
+        )
+    elif fact_checks is not None:
         claim_lines = "\n".join(
             f"- [{c.status}] {c.claim} (Sources: {', '.join(c.supporting_source_ids) or 'None'}) | Note: {c.explanation}"
             for c in fact_checks.claim_checks

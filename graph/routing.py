@@ -118,6 +118,10 @@ def route_after_fact_check(
     if state.get("status") == "failed":
         return ROUTE_ERROR_END
 
+    # Do not trigger extra search loops when the fact-checker itself failed to run.
+    if state.get("fact_check_failed", False):
+        return ROUTE_REPORT_WRITER
+
     fact_checks = state.get("fact_checks")
     needs_more = bool(state.get("needs_additional_research", False)) or (
         fact_checks is not None and fact_checks.insufficient_evidence

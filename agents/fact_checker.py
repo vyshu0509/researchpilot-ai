@@ -14,7 +14,20 @@ from services.llm_provider import MockChatModel, get_llm
 from tools.source_extractor import SourceMetadata
 
 _TOKEN_RE = re.compile(r"[a-z0-9]{4,}")
-_CONFLICT_CUES = {"mixed", "contradict", "disagree", "however", "overhead", "limits", "risk"}
+_CITATION_TAG_RE = re.compile(r"\[(S\d+)\]")
+_CAVEAT_CUES = {"mixed", "however", "overhead", "limits", "risk"}
+_CONTRADICTION_CUES = {
+    "contradict",
+    "contradictory",
+    "contradicts",
+    "disagree",
+    "disagrees",
+    "conflicting",
+    "refute",
+    "refutes",
+    "contrary",
+}
+_CONFLICT_CUES = _CAVEAT_CUES | _CONTRADICTION_CUES
 
 
 class FactCheckerOutput(BaseModel):
@@ -22,6 +35,7 @@ class FactCheckerOutput(BaseModel):
 
     fact_checks: FactCheckResult
     verified_source_ids: list[str] = Field(default_factory=list)
+    verification_failed: bool = Field(default=False)
     warnings: list[str] = Field(default_factory=list)
     errors: list[str] = Field(default_factory=list)
 
@@ -82,12 +96,25 @@ class FactCheckerAgent:
                 errors=[],
             )
 
-        raw_result, llm_errors = self._verify_claims(
+        raw_result, llm_errors, verification_failed = self._verify_claims(
             research_topic=clean_topic,
             findings=findings,
             sources=sources,
             analysis=analysis,
         )
+
+        if verification_failed:
+            warnings.append(
+                "Automated fact verification could not be completed due to an LLM error; "
+                "claims remain unverified."
+            )
+            return FactCheckerOutput(
+                fact_checks=raw_result,
+                verified_source_ids=[],
+                verification_failed=True,
+                warnings=warnings,
+                errors=llm_errors,
+            )
 
         validated_result, verified_ids, post_warnings = self._enforce_evidence_rules(
             raw=raw_result,
@@ -99,6 +126,7 @@ class FactCheckerAgent:
         return FactCheckerOutput(
             fact_checks=validated_result,
             verified_source_ids=verified_ids,
+            verification_failed=False,
             warnings=warnings,
             errors=llm_errors,
         )
@@ -113,8 +141,15 @@ class FactCheckerAgent:
         )
         return {
             "fact_checks": output.fact_checks,
-            "needs_additional_research": output.fact_checks.insufficient_evidence,
-            "additional_queries": output.fact_checks.followup_queries,
+            "fact_check_failed": output.verification_failed,
+            "needs_additional_research": (
+                False
+                if output.verification_failed
+                else output.fact_checks.insufficient_evidence
+            ),
+            "additional_queries": (
+                [] if output.verification_failed else output.fact_checks.followup_queries
+            ),
             "status": "fact_checking",
             "current_stage": "fact_checker",
             "stage_history": ["fact_checker"],
@@ -128,10 +163,19 @@ class FactCheckerAgent:
         findings: list[ResearchFinding],
         sources: list[SourceMetadata],
         analysis: AnalysisResult | None,
-    ) -> tuple[FactCheckResult, list[str]]:
+    ) -> tuple[FactCheckResult, list[str], bool]:
         """Invoke the LLM (or deterministic Mock Mode verifier) to audit claims."""
         if isinstance(self.llm, MockChatModel) and self.llm.structured_responder is None:
-            return self._build_mock_fact_check(research_topic, findings, sources), []
+            return (
+                self._build_mock_fact_check(
+                    research_topic,
+                    findings,
+                    sources,
+                    analysis=analysis,
+                ),
+                [],
+                False,
+            )
 
         messages = build_fact_checker_messages(
             research_topic=research_topic,
@@ -143,17 +187,18 @@ class FactCheckerAgent:
             structured_llm = self.llm.with_structured_output(FactCheckResult)
             result = structured_llm.invoke(messages)
             if isinstance(result, FactCheckResult):
-                return result, []
-            return FactCheckResult.model_validate(result), []
+                return result, [], False
+            return FactCheckResult.model_validate(result), [], False
         except Exception as exc:
             return (
                 FactCheckResult(
                     claim_checks=[],
                     weak_or_outdated_sources=self._detect_weak_sources(sources),
-                    insufficient_evidence=True,
-                    followup_queries=[f"{research_topic} verification sources"],
+                    insufficient_evidence=False,
+                    followup_queries=[],
                 ),
                 [f"Fact-checker LLM call failed: {exc}"],
+                True,
             )
 
     def _enforce_evidence_rules(
@@ -189,8 +234,8 @@ class FactCheckerAgent:
             explanation = check.explanation.strip()
             correction = check.recommended_correction
 
-            # Never treat a claim with zero valid supporting sources as supported.
-            if status in {"Supported by sources", "Partially supported"} and not kept_ids:
+            # Never treat a claim with zero valid supporting sources as supported or conflicting.
+            if status in {"Supported by sources", "Partially supported", "Conflicting evidence"} and not kept_ids:
                 status = "Unsupported"
                 warnings.append(
                     f"Downgraded claim '{check.claim[:60]}' to 'Unsupported' due to missing valid source IDs."
@@ -270,9 +315,14 @@ class FactCheckerAgent:
         research_topic: str,
         findings: list[ResearchFinding],
         sources: list[SourceMetadata],
+        analysis: AnalysisResult | None = None,
     ) -> FactCheckResult:
         """Audit claims against retrieved source snippets deterministically in Mock Mode."""
         source_map = {src.source_id: src for src in sources}
+        sources_by_subtopic: dict[str, list[SourceMetadata]] = {}
+        for src in sources:
+            sources_by_subtopic.setdefault(src.subtopic, []).append(src)
+
         checks: list[ClaimVerification] = []
         followup_queries: list[str] = []
 
@@ -294,6 +344,7 @@ class FactCheckerAgent:
             claim_tokens = set(_TOKEN_RE.findall(finding.summary.lower()))
             matched_ids: list[str] = []
             has_conflict_cue = False
+            has_contradiction_cue = False
 
             for sid in valid_cited:
                 src_text = f"{source_map[sid].title} {source_map[sid].retrieved_info}".lower()
@@ -303,6 +354,20 @@ class FactCheckerAgent:
                     matched_ids.append(sid)
                 if any(cue in src_text for cue in _CONFLICT_CUES):
                     has_conflict_cue = True
+                if any(cue in src_text for cue in _CONTRADICTION_CUES):
+                    has_contradiction_cue = True
+
+            # Detect cross-source contradiction within the same subtopic when findings cite 1 source each.
+            cross_source_conflict_ids: list[str] = []
+            if matched_ids and has_contradiction_cue and len(valid_cited) == 1:
+                sub_sources = sources_by_subtopic.get(finding.subtopic, [])
+                for other_src in sub_sources:
+                    if other_src.source_id in matched_ids:
+                        continue
+                    other_text = f"{other_src.title} {other_src.retrieved_info}".lower()
+                    if not any(cue in other_text for cue in _CONTRADICTION_CUES):
+                        cross_source_conflict_ids = [other_src.source_id, matched_ids[0]]
+                        break
 
             if not matched_ids:
                 checks.append(
@@ -315,6 +380,19 @@ class FactCheckerAgent:
                     )
                 )
                 followup_queries.append(f"{research_topic} {finding.subtopic} verification")
+            elif cross_source_conflict_ids:
+                checks.append(
+                    ClaimVerification(
+                        claim=finding.summary,
+                        status="Conflicting evidence",
+                        supporting_source_ids=cross_source_conflict_ids,
+                        explanation=(
+                            "Retrieved sources within the same subtopic report explicitly "
+                            "contradictory outcomes."
+                        ),
+                        recommended_correction="Present contrasting evidence and methodological differences side by side.",
+                    )
+                )
             elif has_conflict_cue and len(valid_cited) >= 2:
                 checks.append(
                     ClaimVerification(
@@ -344,6 +422,36 @@ class FactCheckerAgent:
                         explanation="Retrieved source content aligns with the claim.",
                     )
                 )
+
+        # Audit analysis-level cross-source disagreements when cited sources show explicit contradiction cues.
+        if analysis is not None and analysis.disagreements:
+            existing_conflict_sets = {
+                tuple(sorted(c.supporting_source_ids))
+                for c in checks
+                if c.status == "Conflicting evidence"
+            }
+            for item in analysis.disagreements:
+                cited = [sid for sid in _CITATION_TAG_RE.findall(item) if sid in source_map]
+                unique_cited = list(dict.fromkeys(cited))
+                if len(unique_cited) < 2:
+                    continue
+                if tuple(sorted(unique_cited)) in existing_conflict_sets:
+                    continue
+                cited_texts = [
+                    f"{source_map[sid].title} {source_map[sid].retrieved_info}".lower()
+                    for sid in unique_cited
+                ]
+                if any(any(cue in txt for cue in _CONTRADICTION_CUES) for txt in cited_texts):
+                    checks.append(
+                        ClaimVerification(
+                            claim=item,
+                            status="Conflicting evidence",
+                            supporting_source_ids=unique_cited,
+                            explanation="Cross-source disagreement backed by explicitly contradicting source evidence.",
+                            recommended_correction="Present both viewpoints with scope qualifiers.",
+                        )
+                    )
+                    existing_conflict_sets.add(tuple(sorted(unique_cited)))
 
         insufficient = len(sources) < 2 or any(
             c.status in {"Unsupported", "Requires additional research"} for c in checks

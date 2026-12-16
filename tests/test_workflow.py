@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
+from agents.fact_checker import FactCheckerAgent
 from graph.state import (
     ClaimVerification,
     FactCheckResult,
@@ -245,3 +246,46 @@ def test_stream_research_emits_real_node_updates() -> None:
         "fact_checker",
         "report_writer",
     ]
+
+
+def test_fact_checker_llm_failure_skips_additional_research_and_reports_limitation() -> None:
+    """FactChecker LLM errors must not trigger additional_research and must warn in report."""
+
+    def failing_fact_check_llm(_schema, _prompt):
+        raise RuntimeError("Fact-checker model rate limited")
+
+    failing_fc = FactCheckerAgent(
+        llm=MockChatModel(structured_responder=failing_fact_check_llm)
+    )
+    workflow = build_research_workflow(
+        llm=MockChatModel(),
+        search_provider=MockSearchProvider(),
+        fact_checker=failing_fc,
+    )
+
+    final_state = run_research(
+        research_topic="Generative AI in Software Engineering",
+        max_subtopics=2,
+        max_research_iterations=2,
+        workflow=workflow,
+    )
+
+    assert final_state["status"] == "completed"
+    assert final_state["fact_check_failed"] is True
+    assert final_state["research_iteration"] == 0
+    assert "additional_research" not in final_state["stage_history"]
+    assert final_state["stage_history"] == [
+        "initialized",
+        "planner",
+        "coordinator_research",
+        "analyst",
+        "fact_checker",
+        "report_writer",
+    ]
+    assert any("Fact-checker model rate limited" in err for err in final_state["errors"])
+
+    report = final_state["final_report"]
+    assert report is not None
+    assert "could not be completed" in report.executive_summary.lower()
+    assert "could not be completed" in report.markdown_content.lower()
+    assert any("fact verification could not be completed" in lim.lower() for lim in report.limitations)

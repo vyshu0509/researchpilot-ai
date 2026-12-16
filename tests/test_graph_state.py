@@ -199,3 +199,37 @@ def test_state_compatible_with_langgraph_state_graph_and_reducers() -> None:
     assert result["final_report"] is not None
     assert "initialized" in result["stage_history"]
     assert "report_writer" in result["stage_history"]
+
+
+def test_merge_findings_deduplicates_verbatim_repeats_while_keeping_distinct_perspectives() -> None:
+    """_merge_findings must drop identical summary+source duplicates without losing distinct claims from the same source."""
+    from graph.state import _merge_findings
+
+    f1 = ResearchFinding(
+        subtopic="Velocity",
+        summary="Deployment frequency increased by 35% in large orgs.",
+        source_ids=["S1"],
+    )
+    f1_duplicate = ResearchFinding(
+        subtopic="Follow-up Verification Round 1",
+        summary="  Deployment   frequency increased by 35% in large orgs. ",
+        source_ids=["S1"],
+    )
+    f2_distinct_perspective = ResearchFinding(
+        subtopic="Velocity",
+        summary="Same source S1 also warns onboarding latency worsened in small teams.",
+        source_ids=["S1"],
+    )
+
+    merged = _merge_findings([f1], [f1_duplicate, f2_distinct_perspective])
+    assert len(merged) == 2
+    assert merged[0].summary == f1.summary
+    assert merged[1].summary == f2_distinct_perspective.summary
+
+    other_planned_subtopic = ResearchFinding(
+        subtopic="Quality",
+        summary=f1.summary,
+        source_ids=["S1"],
+    )
+    merged_cross = _merge_findings([f1], [other_planned_subtopic])
+    assert len(merged_cross) == 2

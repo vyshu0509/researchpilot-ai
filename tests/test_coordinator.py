@@ -264,3 +264,51 @@ def test_coordinator_validates_configuration() -> None:
         CoordinatorAgent(research_agent=agent, max_retries=-1)
     with pytest.raises(ValueError, match="max_results_per_query"):
         CoordinatorAgent(research_agent=agent, max_results_per_query=0)
+
+
+def test_coordinator_deduplicates_identical_subtopic_findings_preserving_perspectives() -> None:
+    """Coordinator should merge identical intra-subtopic summaries while keeping distinct perspectives on the same source."""
+
+    class MultiPerspectiveAgent:
+        def run(self, subtopic: str, queries: list[str], **_kwargs) -> ResearchOutput:
+            src = SourceMetadata(
+                source_id="S1",
+                title="Shared Report",
+                url="https://example.org/shared",
+                publisher="example.org",
+                retrieved_info="Evidence.",
+                subtopic=subtopic,
+            )
+            return ResearchOutput(
+                subtopic=subtopic,
+                queries_executed=queries,
+                sources=[src],
+                findings=[
+                    ResearchFinding(
+                        subtopic=subtopic,
+                        summary="Identical repeated summary.",
+                        source_ids=["S1"],
+                    ),
+                    ResearchFinding(
+                        subtopic=subtopic,
+                        summary="  identical repeated   summary. ",
+                        source_ids=["S1"],
+                    ),
+                    ResearchFinding(
+                        subtopic=subtopic,
+                        summary="Distinct opposing nuance backed by the same source.",
+                        source_ids=["S1"],
+                    ),
+                ],
+            )
+
+    plan = ResearchPlan(
+        objective="Deduplication test",
+        subtopics=[SubtopicPlan(title="Trade-offs", search_queries=["q1"])],
+    )
+    coordinator = CoordinatorAgent(research_agent=MultiPerspectiveAgent())  # type: ignore[arg-type]
+    res = coordinator.execute_plan(plan)
+
+    assert len(res.findings) == 2
+    assert res.findings[0].summary == "Identical repeated summary."
+    assert res.findings[1].summary == "Distinct opposing nuance backed by the same source."
